@@ -1,0 +1,7 @@
+streamlit>=1.35,<2
+cryptography>=45,<51
+pypdf>=5,<7
+pytest>=8,<10
+pyHanko>=0.31,<0.33
+Pillow>=10,<13
+reportlab>=4,<5
