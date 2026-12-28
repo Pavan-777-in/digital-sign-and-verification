@@ -1,0 +1,7 @@
+streamlit>=1.35,<2
+cryptography>=45,<51
+pypdf>=5,<7
+pytest>=8,<10
+pyHanko>=0.31,<0.33
+psycopg[binary]>=3.2,<4
+python-dotenv>=1.0,<2
