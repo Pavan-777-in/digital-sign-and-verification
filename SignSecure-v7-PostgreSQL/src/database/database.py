@@ -1,24 +1,99 @@
-"""PostgreSQL only. Every transaction commits or rolls back and then closes."""
+"""Pure-Python PostgreSQL adapter with verified TLS and private schema isolation."""
 from contextlib import contextmanager
-from src.config import DATABASE_URL
+import re
+import ssl
+from urllib.parse import urlsplit, parse_qs, unquote
+from src.config import DATABASE_URL, PROJECT_ROOT
+import os
+
+DEFAULT_SCHEMA = "signsecure_private"
 
 def database_url(value=None):
     dsn = value or DATABASE_URL
     if not isinstance(dsn,str) or not dsn.strip():
-        raise RuntimeError("Configure SDS_DATABASE_URL in .env before running SignSecure.")
+        raise RuntimeError("Configure SDS_DATABASE_URL in your server environment.")
     return dsn
+
+def connection_parameters(dsn):
+    url=urlsplit(database_url(dsn))
+    if url.scheme not in ("postgres","postgresql") or not url.hostname or not url.username or not url.password:
+        raise ValueError("Use a PostgreSQL connection URI with username and password.")
+    query=parse_qs(url.query,strict_parsing=True)
+    if set(query)-{"sslmode","sslrootcert","schema"} or any(len(v)!=1 for v in query.values()):
+        raise ValueError("Unsupported connection URI options.")
+    schema=query.get("schema",[DEFAULT_SCHEMA])[0]
+    if not re.fullmatch(r"signsecure_private|ss_test_[0-9a-f]{32}",schema):
+        raise ValueError("Invalid private database schema.")
+    local=url.hostname in ("localhost","127.0.0.1","::1")
+    mode=query.get("sslmode",["disable" if local else "verify-full"])[0]
+    if mode=="disable" and local:
+        tls=False
+    elif mode in ("verify-full","require"):
+        # Even 'require' is upgraded to authenticated TLS; never trust arbitrary certificates.
+        cafile=query.get("sslrootcert",[os.environ.get("SDS_SSL_ROOT_CERT")])[0]
+        tls=ssl.create_default_context(cafile=cafile or None)
+        tls.minimum_version=ssl.TLSVersion.TLSv1_2
+    else:
+        raise ValueError("Remote connections require verified TLS.")
+    return dict(user=unquote(url.username),password=unquote(url.password),host=url.hostname,
+                port=url.port or 5432,database=unquote(url.path.lstrip("/") or "postgres"),
+                ssl_context=tls,timeout=30,application_name="SignSecure"),schema
+
+class Result:
+    def __init__(self,cursor): self.cursor=cursor
+    @property
+    def rowcount(self): return self.cursor.rowcount
+    def _row(self,row):
+        if row is None:return None
+        return {str(desc[0].decode() if isinstance(desc[0],bytes) else desc[0]): value
+                for desc,value in zip(self.cursor.description,row)}
+    def fetchone(self): return self._row(self.cursor.fetchone())
+    def fetchall(self): return [self._row(row) for row in self.cursor.fetchall()]
+    def __iter__(self):
+        for row in self.cursor: yield self._row(row)
+
+class Connection:
+    def __init__(self,raw): self.raw=raw; self.cursors=[]
+    def execute(self,statement,params=()):
+        cursor=self.raw.cursor()
+        self.cursors.append(cursor)
+        cursor.execute(statement,params)
+        return Result(cursor)
+    def close(self):
+        for cursor in self.cursors:
+            try: cursor.close()
+            except Exception: pass
+        self.raw.close()
 
 @contextmanager
 def connect(db_url=None):
-    import psycopg
-    from psycopg.rows import dict_row
-    # Dedicated database for this app. Serialize short registry transactions so
-    # approval, revocation, quotas, persistent throttles and chained log appends
-    # cannot race between tabs or application workers.
-    with psycopg.connect(database_url(db_url), row_factory=dict_row, connect_timeout=10) as conn:
+    import pg8000.dbapi
+    params,schema=connection_parameters(db_url)
+    raw=pg8000.dbapi.connect(**params)
+    conn=Connection(raw)
+    try:
         conn.execute("SET LOCAL lock_timeout = '20s'")
+        conn.execute("SET LOCAL statement_timeout = '60s'")
+        conn.execute(f'SET LOCAL search_path TO "{schema}", pg_catalog')
         conn.execute("SELECT pg_advisory_xact_lock(734085271)")
         yield conn
+        raw.commit()
+    except BaseException:
+        try: raw.rollback()
+        except Exception: pass
+        raise
+    finally:
+        conn.close()
+
+def prepare_schema(conn,db_url=None):
+    _,schema=connection_parameters(db_url)
+    if conn.execute("SELECT to_regnamespace(%s) AS schema_exists",(schema,)).fetchone()["schema_exists"] is None:
+        conn.execute(f'CREATE SCHEMA "{schema}"')
+    conn.execute(f'REVOKE ALL ON SCHEMA "{schema}" FROM PUBLIC')
+    # Supabase API roles never receive access to the private registry.
+    for role in ("anon","authenticated","service_role"):
+        if conn.execute("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=%s) AS present",(role,)).fetchone()["present"]:
+            conn.execute(f'REVOKE ALL ON SCHEMA "{schema}" FROM "{role}"')
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS signers (
@@ -57,6 +132,16 @@ def apply_schema(conn, schema):
         if statement.strip():
             conn.execute(statement)
 
+def protect_tables(conn, names):
+    for name in names:
+        conn.execute(f'ALTER TABLE "{name}" ENABLE ROW LEVEL SECURITY')
+        conn.execute(f'REVOKE ALL ON TABLE "{name}" FROM PUBLIC')
+        for role in ("anon","authenticated","service_role"):
+            if conn.execute("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=%s) AS present",(role,)).fetchone()["present"]:
+                conn.execute(f'REVOKE ALL ON TABLE "{name}" FROM "{role}"')
+
 def initialize(db_url=None):
     with connect(db_url) as conn:
+        prepare_schema(conn,db_url)
         apply_schema(conn,SCHEMA)
+        protect_tables(conn,("signers","signed_documents","audit_history"))

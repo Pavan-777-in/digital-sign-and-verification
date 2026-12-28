@@ -31,6 +31,15 @@ def public_key_fingerprint(public_key) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
+def generate_encrypted_rsa_key(passphrase):
+    if not isinstance(passphrase,str) or len(passphrase)<12:
+        raise ValueError("Private key passphrase must contain at least 12 characters")
+    private=rsa.generate_private_key(public_exponent=65537,key_size=3072)
+    encoded=private.private_bytes(serialization.Encoding.PEM,serialization.PrivateFormat.PKCS8,
+                                  serialization.BestAvailableEncryption(passphrase.encode("utf-8")))
+    return private.public_key(),encoded
+
+
 def generate_key_pair(signer_id: str, passphrase: str, algorithm="Ed25519", keys_dir: Path | None = None):
     signer_id = validate_signer_id(signer_id)
     if not isinstance(passphrase, str) or len(passphrase) < 12:

@@ -1,75 +1,43 @@
-# SignSecure V7 — cryptographic digital signatures with PostgreSQL
+# SignSecure V8 — Supabase PostgreSQL
 
-A local Streamlit project for registered signers, public verification and Super Admin monitoring. V7 implements the mentor's three requested updates:
+Cryptographic RSA-3072/RSA-PSS/SHA-256 PDF signing, automatic PDF-only verification, admin-approved individual accounts, and a metadata-only Super Admin portal. The application uses direct server-side PostgreSQL over verified TLS with the pure-Python pg8000 driver (no libpq.dll or local PostgreSQL installation).
 
-1. **Cryptographic signature only.** No signature photo. The signer uses an encrypted RSA-3072 private key to embed a CMS RSA-PSS/SHA-256 signature in the PDF; the visible signature widget displays the certificate signer and signing time on the last page. Reserve blank space in that corner. The original PDF bytes are retained as its first revision.
-2. **Automatic verification.** The recipient uploads only the signed PDF and presses Verify. The service computes SHA-256 over the complete received file, finds its PostgreSQL registry entry automatically, validates the embedded signature against its registered certificate and fingerprint, checks MAC-protected registry integrity, and checks current signer approval and key revocation. No manual verification code, JSON sidecar, or signature photo.
-3. **PostgreSQL.** Runtime persistence uses native PostgreSQL and psycopg3, with relational constraints, indexed digest lookup and parameter-bound queries. There is no SQLite runtime fallback. The optional migration tool reads the previous V6 SQLite file only to import existing data.
+## Windows / local setup
 
-## Install on Windows
+1. Create a dedicated Supabase project in the dashboard. Choose a region near your users. Wait until healthy.
+2. In the project click **Connect → Session pooler** (port 5432). Use the URI, replacing the password placeholder with your URL-encoded database password. Do not paste credentials into GitHub, chats, or screenshots.
+3. Open PowerShell in this application folder and run:
+   ```powershell
+   py -3.12 -m venv .venv
+   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+   .\.venv\Scripts\python.exe provision_supabase.py
+   ```
+   The one-time provisioning script prompts for the owner URI privately, creates the dedicated non-superuser `signsecure_app` role and private schema, and saves the generated runtime URI and master key to local ignored `.env`. If you already have a runtime role, instead use `configure_database.py` with its URI and original master key. If TLS trust fails, obtain the official root certificate from Supabase and set SDS_SSL_ROOT_CERT to its local path before running the script. Do not disable verification.
+4. Run ` .\.venv\Scripts\python.exe bootstrap_admin.py ` to create the first Super Admin once; choose a unique password. For an existing registry, retain its administrator.
+5. Run ` .\.venv\Scripts\python.exe -m streamlit run app.py --server.address 127.0.0.1 `.
 
-Extract V7 into a new folder. Open PowerShell in the folder containing `app.py`.
+## Deploy
 
-### 1. Install Python dependencies
-```powershell
-py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+Use Python 3.12, entry point `SignSecure-v7-PostgreSQL/app.py`, branch `main`. For Streamlit Community Cloud, add the following to the app's **Secrets** settings (not the repository):
+```toml
+SDS_DATABASE_URL = "your dedicated role's session pooler PostgreSQL URI"
+SDS_MASTER_KEY = "your exact persistent 64-character hexadecimal master key"
 ```
-Use Python 3.11 or 3.12 if your machine has several Python versions.
+For Docker, build from the repository root (`docker build -t signsecure .`), pass the two secrets via the hosting provider's secret manager, and route HTTPS to port 8501. The container has no persistent local-key dependency for new keys. Bootstrap the admin using the same secrets before exposing the application. Never use a privileged postgres account as the deployed runtime login. Do not expose the raw PostgreSQL URI or master key to a browser. The app uses its own authentication and authorization, not Supabase Auth.
 
-### 2. Install PostgreSQL
-Get PostgreSQL and pgAdmin from https://www.postgresql.org/download/windows/. Use the default local port 5432 unless already occupied.
-Follow [docs/postgresql_setup.md](docs/postgresql_setup.md) to create a dedicated non-superuser role `signsecure_app` and a database `signsecure` owned by that role. This is separate from the application's Super Admin.
+## Security and data persistence
 
-### 3. Configure the database
-```powershell
-.\.venv\Scripts\python.exe configure_database.py
-```
-The script verifies PostgreSQL connectivity and writes an ignored local .env containing the database connection. It prompts with hidden password input. No default database password is shipped.
+All app tables live in `signsecure_private`; RLS is enabled with no API policies and public/API role grants revoked. Do not expose this schema via the Data API. The dedicated role owns these tables so server-side SQL can operate after application-level authorization. User PDFs are AES-GCM encrypted; new private signing keys are encrypted with their separate passphrase and then encrypted with the server master key before database storage. The master key must stay constant across deployments and backups. Losing it makes encrypted data unavailable. Account and session MACs, registry MACs, password hashing, approval gates, role checks, and audit history are retained. The admin dashboard does not return signing-key ciphertext or PDF bytes.
 
-### 4. Create the first Super Admin (fresh setup)
-```powershell
-.\.venv\Scripts\python.exe bootstrap_admin.py
-```
-Enter your chosen username, name, email, and new password. No default admin credentials. The bootstrap is terminal-only, and refuses to create a second admin.
-
-**If retaining V6 accounts and documents**, skip bootstrap and instead follow the migration section below.
-
-### 5. Run the website
-```powershell
-.\.venv\Scripts\python.exe -m streamlit run app.py --server.address 127.0.0.1
-```
-Open http://127.0.0.1:8501. Use the shared Login page with your normal or administrator credentials.
-
-## User roles and workflow
-- Guest: Verify, Login, Create account.
-- Signer: wait for Super Admin approval, log in, generate an RSA signing key using a separate passphrase, upload PDF, sign, download, send signed PDF. Personal documents, keys, activity and account settings remain isolated.
-- Super Admin: account approval, create users, suspend/reactivate, reset passwords, dashboard, document metadata, key fingerprints/revocation, verification logs, audit, alerts, security settings. No administrator authorization to download signer PDFs or use signer private keys. Password-only shared login, no MFA, as previously requested.
-- Verification status: VALID means registered file, embedded cryptographic signature, certificate and live signer/key checks passed. INVALID means unregistered, modified or invalid PDF. REVOKED means the approved signer or key is no longer accepted. It does not certify an independently verified person.
-
-## Optional V6 to V7 migration
-
-Back up V6 completely; stop V6 before import. Install/configure PostgreSQL in V7 but do not launch V7 or run bootstrap yet. V7 needs an empty database and a fresh keys/ folder (only .gitkeep). Then run:
-
-```powershell
-.\.venv\Scripts\python.exe migrate_v6.py "C:\Users\YOUR_NAME\Downloads\SignSecure-v6-admin-portal"
-```
-
-Replace the quoted path with your actual V6 extracted directory containing data/audit.db and keys/v5-master.key. This read-only source import preserves account IDs, passwords, approvals, administrator role, encrypted signing keys, document registry and encrypted signed PDFs, policy and audit history. It discards old sessions and throttles. Old signed PDFs may still show their original V6 handwritten image/code; they are not changed, and the imported registered file can be verified by uploading it alone. For V7 appearance, sign an unsigned original in V7. Documents without authenticated ownership records remain unverifiable. Custom V6 storage paths require arranging the backed-up data and keys in the standard layout first.
-
-Migration is supplied but needs validation against your real PostgreSQL database; an interrupted import may leave copied keys in the target, so preserve them until the database result is checked; keep V6 intact until you have confirmed your accounts and PDFs. If setup fails or V7 was already initialized, use a fresh dedicated database and fresh key directory; never delete a working database to retry.
+Existing V6 data can be imported into an empty target with `migrate_v6.py "path-to-v6"` after provisioning with the original V6 master key (the hex encoding of the existing 32-byte key). Keep the complete original source backup. Old local V7 registries require an explicit migration of their master key and local signing PEMs; do not assume local keys are automatically uploaded.
 
 ## Tests
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_embedded_workflow -v
-```
-
-For full server integration tests, create a dedicated test PostgreSQL database and set `SDS_TEST_DATABASE_URL` as described in [docs/postgresql_setup.md](docs/postgresql_setup.md). Then:
-```powershell
 .\.venv\Scripts\python.exe -m pytest -q
 ```
-Tests check actual CMS signing, automatic verification, tampering, revocation, role checks, encrypted storage, login throttles and audits. Missing PostgreSQL or pyHanko causes dependent tests to skip, rather than pass.
+For real PostgreSQL integration set SDS_TEST_DATABASE_URL to a dedicated test database URI; tests create and remove isolated schemas. GitHub Actions uses an ephemeral PostgreSQL database; it does not use production Supabase credentials.
 
-## Scope and security limits
-Locally trusted self-issued certificates are not public CA certificates or qualified legal identity credentials. Signing time is local system time, not trusted timestamp authority. No MFA by V6 preference; use a unique strong password. Admin reset can enable impersonation and creation of a new key, but not unlock the existing encrypted key. A privileged operating-system or database operator can bypass application-role boundaries; protect .env, keys/ and PostgreSQL backups. Metadata (filenames/hashes) is visible to admin. The global transaction lock preserves local concurrency ordering, but limits throughput. PDF parser checks reduce risk without providing a security sandbox. No public deployment is configured. Keep localhost only. Changing any bytes after signing causes automatic verification to reject the file; even benign post-sign processing may invalidate it. Old V6 keys and migrated backups may contain secrets; do not commit them.
+## Limits
+
+Self-issued certificates establish registered-key integrity, not government-certified identity. Password-only login is retained per project requirements; it is less resistant to account takeover. A database or host administrator with access to the master key is outside the application role boundary. Production needs HTTPS, rate limits at the hosting edge, backups, secret rotation planning, monitoring, independent review and real integration tests. Do not consider source changes alone proof of a live successful deployment.

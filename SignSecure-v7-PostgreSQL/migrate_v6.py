@@ -11,7 +11,7 @@ import sqlite3
 from src.config import KEYS_DIR
 from src.database.database import connect
 from src.database.security_schema import initialize_security
-from src.security.crypto import account_mac
+from src.security.crypto import account_mac, master_key, seal
 from src.core.key_management import validate_signer_id
 
 TABLES = {
@@ -36,12 +36,11 @@ def migrate(source,keys_dir=KEYS_DIR,db_url=None):
     if not old_db.is_file() or not (old_keys/"v5-master.key").is_file():
         raise ValueError("V6 data/audit.db or keys/v5-master.key is missing. Restore the complete backup.")
     if keys_dir==old_keys.resolve():
-        raise ValueError("V7 must have its own separate key directory.")
+        raise ValueError("Use a separate V8 installation.")
     if len((old_keys/"v5-master.key").read_bytes())!=32:
         raise ValueError("V6 master key is invalid.")
-    keys_dir.mkdir(parents=True,exist_ok=True,mode=0o700)
-    if any(p.name!=".gitkeep" for p in keys_dir.iterdir()):
-        raise ValueError("V7 keys directory is not empty. Use a fresh V7 folder/key directory.")
+    if not hmac.compare_digest(master_key(keys_dir),(old_keys/"v5-master.key").read_bytes()):
+        raise ValueError("Configure SDS_MASTER_KEY using the original V6 master key before migration.")
     initialize_security(db_url)
     try:
         with contextlib.closing(sqlite3.connect(old_db.as_uri()+"?mode=ro",uri=True)) as old:
@@ -58,16 +57,6 @@ def migrate(source,keys_dir=KEYS_DIR,db_url=None):
                 for table in (*TABLES,"sessions","throttles"):
                     if c.execute(f"SELECT EXISTS(SELECT 1 FROM {table}) AS present").fetchone()["present"]:
                         raise ValueError("Target database is not empty. Create a new dedicated PostgreSQL database.")
-                files=["v5-master.key"]
-                for row in old.execute("SELECT signer_id FROM account_keys"):
-                    files.append(validate_signer_id(row["signer_id"])+".pem")
-                for name in files:
-                    path=old_keys/name
-                    if not path.is_file():
-                        raise ValueError("A V6 signing key file is missing. Restore the complete backup.")
-                    dest=keys_dir/name
-                    fd=os.open(str(dest),os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
-                    with os.fdopen(fd,"wb") as handle: handle.write(path.read_bytes())
                 counts={}
                 for table,columns in TABLES.items():
                     select=", ".join(legacy_columns(columns))
@@ -76,12 +65,17 @@ def migrate(source,keys_dir=KEYS_DIR,db_url=None):
                     for row in old.execute(f"SELECT {select} FROM {table}"):
                         c.execute(insert,tuple(row))
                         counts[table]+=1
+                for row in old.execute("SELECT signer_id,user_id FROM account_keys"):
+                    sid=validate_signer_id(row["signer_id"])
+                    path=old_keys/(sid+".pem")
+                    if not path.is_file(): raise ValueError("Missing original V6 signing key.")
+                    cipher=seal(keys_dir,path.read_bytes(),"key:"+row["user_id"]+":"+sid)
+                    c.execute("UPDATE account_keys SET private_key_ciphertext=%s WHERE signer_id=%s",(cipher,sid))
                 for table in ("audit_history","security_events"):
                     c.execute(f"SELECT setval(pg_get_serial_sequence('{table}','id'),GREATEST(COALESCE(MAX(id),0),1),MAX(id) IS NOT NULL) FROM {table}")
         return counts
     except BaseException:
-        # Retain copied keys on uncertain commit; deleting them could make a
-        # committed import unrecoverable. Source backup is always unchanged.
+        # Source backup remains unchanged.
         raise
 
 def main():
@@ -93,7 +87,7 @@ def main():
     except ValueError as exc:
         print(str(exc));return 1
     except Exception:
-        print("Migration failed. No intentional source changes were made. Check PostgreSQL, V6 schema, and keys. Copied target keys may remain; inspect the target before retrying.")
+        print("Migration failed. No intentional source changes were made. Check PostgreSQL, V6 schema, and keys. Inspect the target before retrying.")
         return 1
     print("Migration completed. Imported accounts:",counts["accounts"],"; documents:",counts["signed_documents"])
     print("Sessions and throttles were not imported. Log in with your existing credentials.")

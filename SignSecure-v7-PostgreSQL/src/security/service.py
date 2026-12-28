@@ -16,7 +16,7 @@ from cryptography.x509.oid import NameOID
 from src.config import KEYS_DIR, MAX_PDF_BYTES
 from src.database.database import connect, database_url
 from src.database.security_schema import initialize_security
-from src.core.key_management import generate_key_pair, load_private_key, public_key_pem, public_key_fingerprint, load_public_key
+from src.core.key_management import generate_encrypted_rsa_key, load_private_key, public_key_pem, public_key_fingerprint, load_public_key
 from src.core.pdf_certificate import issue_certificate, validate_display_name
 from src.core.hashing import sha256_hex
 from src.core.pdf_handler import read_pdf
@@ -55,12 +55,17 @@ def email_normalized(value):
 class SecurityService:
     def __init__(self, db_url=None, keys_dir=KEYS_DIR):
         self.db_url, self.keys_dir = database_url(db_url), Path(keys_dir)
+        master_key(self.keys_dir)
         initialize_security(self.db_url)
         with connect(self.db_url) as c:
-            protected=c.execute("SELECT EXISTS(SELECT 1 FROM accounts) AS present").fetchone()["present"]
-            if protected and not (self.keys_dir / "v5-master.key").is_file():
-                raise RuntimeError("Restore the original local master key from a secure backup.")
-            master_key(self.keys_dir)
+            expected=integrity_mac(self.keys_dir,"master-key-check",b"SignSecure registry v8")
+            row=c.execute("SELECT key_mac FROM master_key_check WHERE id=1").fetchone()
+            if row and not hmac.compare_digest(row["key_mac"],expected):
+                raise RuntimeError("Master key mismatch. Restore the original server secret.")
+            if not row:
+                for account in c.execute("SELECT * FROM accounts"):
+                    self._check_account(account)
+                c.execute("INSERT INTO master_key_check(id,key_mac) VALUES(1,%s)",(expected,))
 
     def _check_account(self, row):
         if not row or not hmac.compare_digest(row["account_mac"], account_mac(self.keys_dir,row)):
@@ -258,21 +263,19 @@ class SecurityService:
         password_bytes(passphrase, new=True)
         if hmac.compare_digest(password.encode("utf-8"), passphrase.encode("utf-8")):
             raise ValueError("Use a signing passphrase different from your account password.")
-        sid = "v7_" + uuid.uuid4().hex
+        sid = "v8_" + uuid.uuid4().hex
+        public,encoded=generate_encrypted_rsa_key(passphrase)
+        fingerprint=public_key_fingerprint(public)
+        encrypted=seal(self.keys_dir,encoded,"key:"+user["id"]+":"+sid)
         with connect(self.db_url) as c:
-            current = self._signer(c, token)
-            if c.execute("SELECT COUNT(*) AS n FROM account_keys WHERE user_id=%s AND revoked_at IS NULL", (current["id"],)).fetchone()["n"] >= 3:
+            current=self._signer(c,token)
+            if c.execute("SELECT COUNT(*) AS n FROM account_keys WHERE user_id=%s AND revoked_at IS NULL",(current["id"],)).fetchone()["n"]>=3:
                 raise ValueError("At most three active signing keys are allowed.")
-            public, path = generate_key_pair(sid, passphrase, "RSA-PSS-SHA256", self.keys_dir)
-            try:
-                fingerprint = public_key_fingerprint(public)
-                c.execute("INSERT INTO signers(signer_id,signer_name,algorithm,public_key_pem,fingerprint) VALUES(%s,%s,%s,%s,%s)",
-                          (sid, current["display_name"], "RSA-PSS-SHA256", public_key_pem(public).decode("ascii"), fingerprint))
-                c.execute("INSERT INTO account_keys VALUES(%s,%s,NULL,%s)", (sid, current["id"], self._key_mac(current["id"],sid,fingerprint,None)))
-                self._event(c, current["id"], "CREATE_KEY", "SUCCESS")
-            except Exception:
-                path.unlink(missing_ok=True)
-                raise
+            c.execute("INSERT INTO signers(signer_id,signer_name,algorithm,public_key_pem,fingerprint) VALUES(%s,%s,%s,%s,%s)",
+                      (sid,current["display_name"],"RSA-PSS-SHA256",public_key_pem(public).decode("ascii"),fingerprint))
+            c.execute("INSERT INTO account_keys(signer_id,user_id,revoked_at,key_mac,private_key_ciphertext) VALUES(%s,%s,NULL,%s,%s)",
+                      (sid,current["id"],self._key_mac(current["id"],sid,fingerprint,None),encrypted))
+            self._event(c,current["id"],"CREATE_KEY","SUCCESS")
         return fingerprint
 
     def keys(self, token):
@@ -294,7 +297,7 @@ class SecurityService:
             self._event(c, user["id"], "REVOKE_KEY", "SUCCESS")
 
     def _owned_key(self, c, user_id, signer_id):
-        row = c.execute("""SELECT s.*,k.revoked_at,k.key_mac FROM signers s JOIN account_keys k ON k.signer_id=s.signer_id
+        row = c.execute("""SELECT s.*,k.revoked_at,k.key_mac,k.private_key_ciphertext FROM signers s JOIN account_keys k ON k.signer_id=s.signer_id
                           WHERE k.user_id=%s AND k.signer_id=%s AND k.revoked_at IS NULL""", (user_id, signer_id)).fetchone()
         if not row or not hmac.compare_digest(row["key_mac"],self._key_mac(user_id,signer_id,row["fingerprint"],row["revoked_at"])):
             raise AccessDenied("Signing key is unavailable or its registry integrity check failed.")
@@ -311,8 +314,13 @@ class SecurityService:
                 raise AccessDenied("Signing identity information does not match the account.")
         password_bytes(passphrase)
         try:
-            private = load_private_key(signer_id, passphrase, self.keys_dir)
-        except (ValueError, OSError):
+            if signer["private_key_ciphertext"] is None:
+                # Legacy V7 local key only; migrate it explicitly to cloud storage.
+                private=load_private_key(signer_id,passphrase,self.keys_dir)
+            else:
+                pem=unseal(self.keys_dir,bytes(signer["private_key_ciphertext"]),"key:"+user["id"]+":"+signer_id)
+                private=serialization.load_pem_private_key(pem,passphrase.encode("utf-8"))
+        except Exception:
             with connect(self.db_url) as c: self._event(c, user["id"], "SIGN", "FAILED")
             raise AccessDenied("Signing key could not be unlocked.")
         if public_key_fingerprint(private.public_key()) != signer["fingerprint"]:
@@ -374,7 +382,7 @@ class SecurityService:
                             (user["id"], normalize_document_id(document_id))).fetchone()
             if not row or row["ciphertext"] is None:
                 raise AccessDenied("Document unavailable.")
-            return unseal(self.keys_dir, row["ciphertext"], "pdf:" + user["id"] + ":" + normalize_document_id(document_id)), row["download_name"]
+            return unseal(self.keys_dir, bytes(row["ciphertext"]), "pdf:" + user["id"] + ":" + normalize_document_id(document_id)), row["download_name"]
 
     def delete_copy(self, token, document_id):
         with connect(self.db_url) as c:
@@ -567,7 +575,7 @@ class SecurityService:
         self._reauth(token,password,"ADMIN_REVOKE",role="super_admin")
         with connect(self.db_url) as c:
             admin=self._admin(c,token)
-            row=c.execute("""SELECT k.*,s.fingerprint FROM account_keys k JOIN signers s ON s.signer_id=k.signer_id
+            row=c.execute("""SELECT k.user_id,k.key_mac,s.fingerprint FROM account_keys k JOIN signers s ON s.signer_id=k.signer_id
                 WHERE k.signer_id=%s AND k.revoked_at IS NULL""",(sid,)).fetchone()
             if not row or not hmac.compare_digest(row["key_mac"],self._key_mac(row["user_id"],sid,row["fingerprint"],None)):
                 raise AccessDenied("Key unavailable or integrity check failed.")

@@ -1,5 +1,5 @@
 """PostgreSQL security schema; no SQLite runtime or fallback."""
-from src.database.database import connect, initialize, apply_schema
+from src.database.database import connect, prepare_schema, apply_schema, protect_tables, SCHEMA
 SECURITY_SCHEMA = """
         CREATE TABLE IF NOT EXISTS accounts (
             id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE CHECK(username=lower(username)),
@@ -44,6 +44,11 @@ SECURITY_SCHEMA = """
 CREATE UNIQUE INDEX IF NOT EXISTS one_super_admin ON accounts(role) WHERE role='super_admin';
 """
 def initialize_security(db_url=None):
-    initialize(db_url)
     with connect(db_url) as conn:
+        prepare_schema(conn,db_url)
+        apply_schema(conn,SCHEMA)
         apply_schema(conn,SECURITY_SCHEMA)
+        conn.execute("ALTER TABLE account_keys ADD COLUMN IF NOT EXISTS private_key_ciphertext BYTEA")
+        conn.execute("CREATE TABLE IF NOT EXISTS master_key_check (id INTEGER PRIMARY KEY CHECK(id=1), key_mac TEXT NOT NULL)")
+        protect_tables(conn,("signers","signed_documents","audit_history","accounts","sessions",
+            "account_keys","account_documents","security_events","throttles","security_policy","master_key_check"))

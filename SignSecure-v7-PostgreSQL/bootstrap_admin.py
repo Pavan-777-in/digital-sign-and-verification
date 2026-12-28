@@ -11,9 +11,9 @@ def main():
     try:
         service=SecurityService()
     except Exception:
-        print("PostgreSQL or key storage is unavailable. Configure and start the database first.")
+        print("PostgreSQL or key storage is unavailable. Configure the Supabase database and server master key first.")
         return 1
-    print("SignSecure V7 — first Super Admin setup")
+    print("SignSecure V8 — first Super Admin setup")
     try:
         username=input("Admin username: ").strip()
         full_name=input("Full name: ").strip()

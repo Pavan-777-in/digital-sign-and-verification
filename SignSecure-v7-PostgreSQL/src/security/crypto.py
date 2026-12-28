@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import os
 from pathlib import Path
+from src.config import KEYS_DIR
 from cryptography.exceptions import InvalidKey
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -36,6 +37,14 @@ def digest_secret(value):
 
 def master_key(keys_dir):
     """Create once using exclusive OS creation. Do not silently regenerate a damaged key."""
+    if Path(keys_dir).resolve() == KEYS_DIR.resolve():
+        supplied=os.environ.get("SDS_MASTER_KEY")
+        if supplied:
+            try: key=bytes.fromhex(supplied)
+            except ValueError as exc: raise RuntimeError("Invalid SDS_MASTER_KEY.") from exc
+            if len(key)!=32: raise RuntimeError("SDS_MASTER_KEY must be a 64-character hexadecimal secret.")
+            return key
+        raise RuntimeError("Set the persistent SDS_MASTER_KEY secret in the server environment.")
     directory = Path(keys_dir)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = directory / "v5-master.key"
