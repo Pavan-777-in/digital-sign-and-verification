@@ -21,3 +21,20 @@ class AdapterTests(unittest.TestCase):
         cursor=Mock();cursor.description=[("value",),("flag",)]
         cursor.fetchone.return_value=(5,True)
         self.assertEqual(Result(cursor).fetchone(),{"value":5,"flag":True})
+
+    def test_default_ca_bundle_and_inline_ca_cannot_disable_verification(self):
+        import certifi
+        import os
+        from unittest.mock import patch
+        dsn = "postgresql://u:p@example.com/postgres"
+        with patch.dict(os.environ, {"SDS_SSL_ROOT_CERT_PEM": ""}):
+            cfg, _ = connection_parameters(dsn)
+            self.assertEqual(cfg["ssl_context"].verify_mode, ssl.CERT_REQUIRED)
+        with open(certifi.where(), encoding="ascii") as file:
+            ca_pem = file.read()
+        with patch.dict(os.environ, {"SDS_SSL_ROOT_CERT_PEM": ca_pem}):
+            cfg, _ = connection_parameters(dsn)
+            self.assertEqual(cfg["ssl_context"].verify_mode, ssl.CERT_REQUIRED)
+            self.assertTrue(cfg["ssl_context"].check_hostname)
+            with self.assertRaises(ValueError):
+                connection_parameters(dsn + "?sslrootcert=other.pem")

@@ -5,10 +5,12 @@ __pycache__/
 .env
 .env.*
 !.env.example
-.streamlit/secrets.toml
+**/.streamlit/secrets.toml
 *.pem
 *.key
 *.db
 *.sqlite3
 keys/
 data/
+
+cloud_activation.sql

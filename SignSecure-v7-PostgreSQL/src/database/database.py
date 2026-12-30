@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import re
 import ssl
+import certifi
 from urllib.parse import urlsplit, parse_qs, unquote
 from src.config import DATABASE_URL, PROJECT_ROOT
 import os
@@ -31,7 +32,15 @@ def connection_parameters(dsn):
     elif mode in ("verify-full","require"):
         # Even 'require' is upgraded to authenticated TLS; never trust arbitrary certificates.
         cafile=query.get("sslrootcert",[os.environ.get("SDS_SSL_ROOT_CERT")])[0]
-        tls=ssl.create_default_context(cafile=cafile or None)
+        pem=os.environ.get("SDS_SSL_ROOT_CERT_PEM")
+        if cafile and pem:
+            raise ValueError("Configure either a CA file or inline CA PEM, not both.")
+        # Use a maintained public CA bundle, independent of Windows TLS interception.
+        # An explicit official CA overrides the public bundle; hostname verification remains on.
+        if pem:
+            tls=ssl.create_default_context(cadata=pem)
+        else:
+            tls=ssl.create_default_context(cafile=cafile or certifi.where())
         tls.minimum_version=ssl.TLSVersion.TLSv1_2
     else:
         raise ValueError("Remote connections require verified TLS.")

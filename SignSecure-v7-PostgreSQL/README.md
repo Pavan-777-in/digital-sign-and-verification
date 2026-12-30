@@ -22,6 +22,31 @@ The hosted project `pkfbjsshsgkuncoicevv` already has all eleven tables and a re
 
 Run the provisioning script in the application folder only after authorizing activation of the hosted database login. It generates the database credential and the persistent master key in the ignored local .env; the owner password is not saved. Keep both generated values secure. To copy the generated values directly to Streamlit Secrets without displaying them in PowerShell, run `Get-Content -Raw .env | Set-Clipboard`. Open Streamlit app Settings → Secrets, paste, save, then clear your clipboard with `Set-Clipboard -Value ''`. Run `bootstrap_admin.py` once before exposing the app; never publish your database or admin credentials.
 
+## Cloud-only activation (recommended if Windows has TLS errors)
+
+This is an alternative to `provision_supabase.py` and `bootstrap_admin.py`, only for the empty pre-provisioned SignSecure project. It does not connect directly to PostgreSQL from your PC. It creates the first admin in a trusted terminal, generates a random database credential and master key, and prepares a guarded SQL transaction. The SQL contains password verifiers, not plaintext passwords or the master key. Both files are private and ignored by Git.
+
+1. In the application folder, with the dependencies installed, run:
+   ```powershell
+   .\.venv\Scripts\python.exe prepare_cloud_setup.py
+   ```
+   Choose the username and password for the Super Admin yourself. Preserve the generated `.env` and `cloud_activation.sql`.
+2. Open the [SignSecure SQL editor](https://supabase.com/dashboard/project/pkfbjsshsgkuncoicevv/sql/new), authenticated as the project owner. Copy the prepared SQL directly to your clipboard:
+   ```powershell
+   Get-Content -Raw .\cloud_activation.sql | Set-Clipboard
+   ```
+   Paste into a new query and run it **once**, only in project `pkfbjsshsgkuncoicevv`. The transaction refuses to overwrite a used registry or active role, and inserts the initial administrator, master-key check and audit event together with role activation. This is a one-time credential setup, not a schema migration. Do not rerun it after success.
+3. Copy the secrets straight to your clipboard (never paste into chat or GitHub):
+   ```powershell
+   Get-Content -Raw .\.env | Set-Clipboard
+   ```
+   In [Streamlit Community Cloud](https://share.streamlit.io/), select your existing SignSecure app → Settings → Secrets, paste the two values, save and reboot the app. Clear the clipboard with `Set-Clipboard -Value ''`. Back up the `.env` securely. Never expose the setup SQL to others.
+4. Open the public app. Verify that the public verification/login/register page loads, then log in with the Super Admin username and password you chose. Do not run either original provisioning script as well. If you need to run the app locally later, fix your trusted TLS certificate before connecting.
+
+### Certificate trust
+
+The Python database driver now uses a maintained public CA bundle and verifies the server hostname. If your network sends an untrusted certificate, do not disable verification or import an unknown CA. Obtain the official certificate from [Supabase database settings](https://supabase.com/dashboard/project/pkfbjsshsgkuncoicevv/database/settings). On a trusted terminal use `$env:SDS_SSL_ROOT_CERT = (Resolve-Path .\supabase-ca.crt).Path` if you saved it under that name. For a hosted deployment use the optional `SDS_SSL_ROOT_CERT_PEM` Streamlit secret containing the authentic PEM certificate in a TOML multiline string instead of a device-specific file path. Configure only one of these CA options. Do not set any CA override unless needed. The app logs a safe category for setup errors; it never prints the database connection URI or master key.
+
 ## Deploy
 
 Use Python 3.12, entry point `SignSecure-v7-PostgreSQL/app.py`, branch `main`. For Streamlit Community Cloud, add the following to the app's **Secrets** settings (not the repository):

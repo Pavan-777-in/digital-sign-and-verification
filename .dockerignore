@@ -10,3 +10,5 @@
 **/*.pem
 **/*.key
 **/*.db
+
+**/cloud_activation.sql
