@@ -8,6 +8,16 @@ from urllib.parse import urlsplit,urlunsplit,quote
 from src.config import PROJECT_ROOT
 from src.database.database import connect,connection_parameters
 
+def complete_owner_uri(template, password):
+    """Replace Supabase's password placeholder without leaking raw credentials."""
+    markers=("[YOUR-DATABASE-PASSWORD]","[YOUR-PASSWORD]")
+    matches=[marker for marker in markers if marker in template]
+    if len(matches)!=1 or template.count(matches[0])!=1:
+        raise ValueError("Copy the Session pooler URI with its password placeholder.")
+    if not password:
+        raise ValueError("Database password is required.")
+    return template.replace(matches[0],quote(password,safe=""))
+
 def main():
     target=PROJECT_ROOT/".env"
     if target.exists():
@@ -18,7 +28,9 @@ def main():
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error",getpass.GetPassWarning)
-            admin_dsn=getpass.getpass("Owner connection URI (hidden): ").strip()
+            admin_dsn=getpass.getpass("Owner connection URI (hidden; password placeholder is OK): ").strip()
+            if any(marker in admin_dsn for marker in ("[YOUR-DATABASE-PASSWORD]","[YOUR-PASSWORD]")):
+                admin_dsn=complete_owner_uri(admin_dsn,getpass.getpass("Database password (hidden): "))
             existing=getpass.getpass("Existing master key for migration only (otherwise blank): ").strip()
         params,schema=connection_parameters(admin_dsn)
         if schema!="signsecure_private" or not params["user"].startswith("postgres.") or params["port"]!=5432:
