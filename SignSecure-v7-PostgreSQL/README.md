@@ -4,7 +4,7 @@ Cryptographic RSA-3072/RSA-PSS/SHA-256 PDF signing, automatic PDF-only verificat
 
 ## Windows / local setup
 
-1. Create a dedicated Supabase project in the dashboard. Choose a region near your users. Wait until healthy.
+1. Use the dedicated SignSecure Supabase project, or create a new dedicated project. Wait until healthy.
 2. In the project click **Connect → Session pooler** (port 5432). Use the URI, replacing the password placeholder with your URL-encoded database password. Do not paste credentials into GitHub, chats, or screenshots.
 3. Open PowerShell in this application folder and run:
    ```powershell
@@ -12,7 +12,7 @@ Cryptographic RSA-3072/RSA-PSS/SHA-256 PDF signing, automatic PDF-only verificat
    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
    .\.venv\Scripts\python.exe provision_supabase.py
    ```
-   The one-time provisioning script prompts for the owner URI privately, creates the dedicated non-superuser `signsecure_app` role and private schema, and saves the generated runtime URI and master key to local ignored `.env`. If you already have a runtime role, instead use `configure_database.py` with its URI and original master key. If TLS trust fails, obtain the official root certificate from Supabase and set SDS_SSL_ROOT_CERT to its local path before running the script. Do not disable verification.
+   The one-time provisioning script prompts for the owner URI privately, creates the dedicated non-superuser `signsecure_app` role and private schema (or activates a pre-provisioned, unused NOLOGIN role), and saves the generated runtime URI and master key to local ignored `.env`. If you already have a runtime role, instead use `configure_database.py` with its URI and original master key. If TLS trust fails, obtain the official root certificate from Supabase and set SDS_SSL_ROOT_CERT to its local path before running the script. Do not disable verification.
 4. Run ` .\.venv\Scripts\python.exe bootstrap_admin.py ` to create the first Super Admin once; choose a unique password. For an existing registry, retain its administrator.
 5. Run ` .\.venv\Scripts\python.exe -m streamlit run app.py --server.address 127.0.0.1 `.
 

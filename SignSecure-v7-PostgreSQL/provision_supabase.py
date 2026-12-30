@@ -31,16 +31,30 @@ def main():
         u=urlsplit(admin_dsn)
         user="signsecure_app."+params["user"].split(".",1)[1]
         runtime=urlunsplit((u.scheme,quote(user,safe="")+":"+quote(password,safe="")+"@"+u.hostname+":5432",u.path,u.query,""))
-        # Never overwrite an existing database role or registry.
+        # Accept only an unused, deliberately pre-provisioned NOLOGIN role,
+        # or a completely fresh project. Never reset a live runtime credential.
         with connect(admin_dsn) as c:
-            if c.execute("SELECT EXISTS(SELECT 1 FROM pg_roles WHERE rolname='signsecure_app') AS present").fetchone()["present"]:
-                raise ValueError("The role already exists; recover its credentials rather than overwriting it.")
-            if c.execute("SELECT to_regnamespace('signsecure_private') AS present").fetchone()["present"]:
-                raise ValueError("Private schema already exists; recover its configuration.")
-            stmt=c.execute("SELECT format(%s::text,%s::text) AS ddl",("CREATE ROLE signsecure_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L",password)).fetchone()["ddl"]
+            role=c.execute("""SELECT rolcanlogin, rolsuper, rolcreaterole, rolcreatedb,
+                rolreplication, rolbypassrls FROM pg_roles WHERE rolname='signsecure_app'""").fetchone()
+            namespace=c.execute("""SELECT pg_get_userbyid(nspowner) AS owner
+                FROM pg_namespace WHERE nspname='signsecure_private'""").fetchone()
+            if role or namespace:
+                if (not role or not namespace or namespace["owner"]!="signsecure_app"
+                    or any(role.values())):
+                    raise ValueError("Existing runtime or unexpected ownership; recover credentials instead.")
+                for table in ("accounts","master_key_check"):
+                    if c.execute("SELECT to_regclass(%s) IS NOT NULL AS present",
+                                 ("signsecure_private."+table,)).fetchone()["present"]:
+                        if c.execute(f"SELECT EXISTS(SELECT 1 FROM signsecure_private.{table}) AS present").fetchone()["present"]:
+                            raise ValueError("Existing registry must not be re-provisioned.")
+                ddl="ALTER ROLE signsecure_app LOGIN PASSWORD %L"
+            else:
+                ddl="CREATE ROLE signsecure_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS PASSWORD %L"
+            stmt=c.execute("SELECT format(%s::text,%s::text) AS ddl",(ddl,password)).fetchone()["ddl"]
             c.execute(stmt)
-            c.execute("GRANT signsecure_app TO postgres")
-            c.execute("CREATE SCHEMA signsecure_private AUTHORIZATION signsecure_app")
+            if not role:
+                c.execute("GRANT signsecure_app TO postgres")
+                c.execute("CREATE SCHEMA signsecure_private AUTHORIZATION signsecure_app")
             c.execute("REVOKE ALL ON SCHEMA signsecure_private FROM PUBLIC, anon, authenticated, service_role")
         # Save the issued credential even if the subsequent pooler test fails; do not orphan the role.
         fd=os.open(str(target),os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
