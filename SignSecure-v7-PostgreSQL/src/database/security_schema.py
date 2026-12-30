@@ -14,7 +14,7 @@ SECURITY_SCHEMA = """
             token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES accounts(id),
             created_at BIGINT NOT NULL, last_seen BIGINT NOT NULL, session_mac TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS session_user ON sessions(user_id);
+        CREATE INDEX IF NOT EXISTS ss_session_user_idx ON sessions(user_id);
         CREATE TABLE IF NOT EXISTS account_keys (
             signer_id TEXT PRIMARY KEY REFERENCES signers(signer_id),
             user_id TEXT NOT NULL REFERENCES accounts(id),
